@@ -18,6 +18,27 @@ eval_result/
 assets/*
 !assets/_download.py
 !assets/files
+# AlohaMini2Pro's maintainable description/configuration sources are code. The
+# large CAD mesh directory remains ignored and is provisioned separately.
+!assets/embodiments/
+assets/embodiments/*
+!assets/embodiments/alohamini2pro/
+assets/embodiments/alohamini2pro/*
+!assets/embodiments/alohamini2pro/*.py
+!assets/embodiments/alohamini2pro/*.md
+!assets/embodiments/alohamini2pro/config.yml
+!assets/embodiments/alohamini2pro/collision_alohamini2pro.yml
+!assets/embodiments/alohamini2pro/curobo_left_tmp.yml
+!assets/embodiments/alohamini2pro/curobo_right_tmp.yml
+!assets/embodiments/alohamini2pro/config/
+!assets/embodiments/alohamini2pro/config/*.yaml
+!assets/embodiments/alohamini2pro/urdf/
+!assets/embodiments/alohamini2pro/urdf/*.urdf
+!assets/embodiments/alohamini2pro/urdf/*.srdf
+!assets/embodiments/alohamini2pro/collision_meshes/
+!assets/embodiments/alohamini2pro/collision_meshes/*.stl
+!assets/embodiments/alohamini2pro/tests/
+!assets/embodiments/alohamini2pro/tests/*.py
 
 policy/weights/*
 
