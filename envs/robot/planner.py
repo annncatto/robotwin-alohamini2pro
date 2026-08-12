@@ -52,22 +52,44 @@ try:
             with open(self.yml_path, "r") as f:
                 yml_data = yaml.safe_load(f)
             self.frame_bias = yml_data["planner"]["frame_bias"]
+            self.self_collision_check = yml_data["planner"].get("self_collision_check", True)
+            self.time_dilation_factor = yml_data["planner"].get("time_dilation_factor")
+            self.gripper_num_steps = int(yml_data["planner"].get("gripper_num_steps", 200))
 
             # motion generation
+            world_table_dims = yml_data["planner"].get("world_table_dims")
+            if world_table_dims is not None:
+                world_table_surface_z = float(yml_data["planner"].get("world_table_surface_z", 0.74))
+                world_table_center_z = world_table_surface_z - float(world_table_dims[2]) / 2.0
+                world_base_pose = np.concatenate([
+                    np.asarray(self.robot_origion_pose.p),
+                    np.asarray(self.robot_origion_pose.q),
+                ])
+                table_p, table_q = self._trans_from_world_to_base(
+                    world_base_pose,
+                    np.asarray([0.0, 0.0, world_table_center_z, 1.0, 0.0, 0.0, 0.0]),
+                )
+                table_pose = [*table_p.tolist(), *table_q.tolist()]
+                table_dims = world_table_dims
+            else:
+                # Preserve the upstream convention for existing embodiments.
+                table_pose = [
+                    self.robot_origion_pose.p[1],
+                    0.0,
+                    0.74 - self.robot_origion_pose.p[2],
+                    1,
+                    0,
+                    0,
+                    0.0,
+                ]
+                table_dims = [0.7, 2, 0.04]
+
             if True:
                 world_config = {
                     "cuboid": {
                         "table": {
-                            "dims": [0.7, 2, 0.04],  # x, y, z
-                            "pose": [
-                                self.robot_origion_pose.p[1],
-                                0.0,
-                                0.74 - self.robot_origion_pose.p[2],
-                                1,
-                                0,
-                                0,
-                                0.0,
-                            ],  # x, y, z, qw, qx, qy, qz
+                            "dims": table_dims,  # x, y, z
+                            "pose": table_pose,  # x, y, z, qw, qx, qy, qz
                         },
                     }
                 }
@@ -76,6 +98,8 @@ try:
                 world_config,
                 interpolation_dt=1 / 250,
                 num_trajopt_seeds=1,
+                self_collision_check=self.self_collision_check,
+                self_collision_opt=self.self_collision_check,
             )
 
             self.motion_gen = MotionGen(motion_gen_config)
@@ -86,6 +110,8 @@ try:
                 interpolation_dt=1 / 250,
                 num_trajopt_seeds=1,
                 num_graph_seeds=1,
+                self_collision_check=self.self_collision_check,
+                self_collision_opt=self.self_collision_check,
             )
             self.motion_gen_batch = MotionGen(motion_gen_config)
             self.motion_gen_batch.warmup(batch=CONFIGS.ROTATE_NUM)
@@ -132,7 +158,10 @@ try:
                 joint_names=self.active_joints_name,
             )
             # plan
-            plan_config = MotionGenPlanConfig(max_attempts=10)
+            plan_config = MotionGenPlanConfig(
+                max_attempts=10,
+                time_dilation_factor=self.time_dilation_factor,
+            )
             if constraint_pose is not None:
                 pose_cost_metric = PoseCostMetric(
                     hold_partial_pose=True,
@@ -146,6 +175,8 @@ try:
             res_result = dict()
             if result.success.item() == False:
                 res_result["status"] = "Fail"
+                result_status = getattr(result, "status", None)
+                res_result["failure_reason"] = "unknown" if result_status is None else str(result_status)
                 return res_result
             else:
                 res_result["status"] = "Success"
@@ -216,7 +247,8 @@ try:
             joint_angles_cuda = (torch.tensor(joint_angles, dtype=torch.float32).cuda().reshape(1, -1))
             joint_angles_cuda = torch.cat([joint_angles_cuda] * num_poses, dim=0)
             start_joint_states = JointState.from_position(joint_angles_cuda, joint_names=self.active_joints_name)
-            # plan
+            # cuRobo only supports time dilation for a single result. Batch
+            # planning here is used for grasp-pose selection, not execution.
             plan_config = MotionGenPlanConfig(max_attempts=10)
             if constraint_pose is not None:
                 pose_cost_metric = PoseCostMetric(
@@ -245,7 +277,7 @@ try:
             return res_result
 
         def plan_grippers(self, now_val, target_val):
-            num_step = 200
+            num_step = self.gripper_num_steps
             dis_val = target_val - now_val
             step = dis_val / num_step
             res = {}

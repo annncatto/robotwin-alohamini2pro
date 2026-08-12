@@ -61,6 +61,7 @@ class Base_Task(gym.Env):
 
         self.FRAME_IDX = 0
         self.task_name = kwags.get("task_name")
+        self.embodiment_name = kwags.get("embodiment_name", "")
         self.save_dir = kwags.get("save_path", "data")
         self.ep_num = kwags.get("now_ep_num", 0)
         self.render_freq = kwags.get("render_freq", 10)
@@ -68,6 +69,14 @@ class Base_Task(gym.Env):
         self.save_data = kwags.get("save_data", False)
         self.dual_arm = kwags.get("dual_arm", True)
         self.eval_mode = kwags.get("eval_mode", False)
+        self.diagnostic_seed = kwags.get("diagnostic_seed")
+        self.task_workspace_offset = np.asarray(
+            kwags.get("left_embodiment_config", {}).get("task_workspace_offset", [0.0, 0.0, 0.0]),
+            dtype=np.float64,
+        )
+        self.task_min_abs_x = float(
+            kwags.get("left_embodiment_config", {}).get("task_min_abs_x", 0.05)
+        )
 
         self.need_topp = True  # TODO
 
@@ -87,7 +96,7 @@ class Base_Task(gym.Env):
         self.plan_success = True
         self.step_lim = None
         self.fix_gripper = False
-        self.setup_scene()
+        self.setup_scene(**kwags)
 
         self.left_js = None
         self.right_js = None
@@ -158,6 +167,12 @@ class Base_Task(gym.Env):
 
         self.stage_success_tag = False
 
+        # Present a valid first frame even when the first motion-planning query
+        # fails. Previously the viewer stayed black until a trajectory started.
+        if self.render_freq:
+            self._update_render()
+            self.viewer.render()
+
     def check_stable(self):
         actors_list, actors_pose_list = [], []
         for actor in self.scene.get_all_actors():
@@ -171,7 +186,7 @@ class Base_Task(gym.Env):
         def check(times):
             nonlocal self, is_stable, actors_list, actors_pose_list
             for _ in range(times):
-                self.scene.step()
+                self._step_scene()
                 for idx, actor in enumerate(actors_list):
                     actors_pose_list[idx].append(actor.get_pose())
 
@@ -185,7 +200,7 @@ class Base_Task(gym.Env):
 
         is_stable = True
         for _ in range(2000):
-            self.scene.step()
+            self._step_scene()
         for idx, actor in enumerate(actors_list):
             actors_pose_list.append([actor.get_pose()])
         check(500)
@@ -214,7 +229,10 @@ class Base_Task(gym.Env):
         sapien.render.set_camera_shader_dir("rt")
         sapien.render.set_ray_tracing_samples_per_pixel(32)
         sapien.render.set_ray_tracing_path_depth(8)
-        sapien.render.set_ray_tracing_denoiser("oidn")
+        # OIDN in this SAPIEN build does not support the CUDA render device used
+        # by newer NVIDIA GPUs. OptiX is the GPU-native denoiser; callers can
+        # still select "none" or "oidn" through the task configuration.
+        sapien.render.set_ray_tracing_denoiser(kwargs.get("ray_tracing_denoiser", "optix"))
 
         # declare sapien scene
         scene_config = sapien.SceneConfig()
@@ -392,12 +410,18 @@ class Base_Task(gym.Env):
         else:
             self.robot.reset(self.scene, self.need_topp, **kwags)
 
-        for link in self.robot.left_entity.get_links():
-            link: sapien.physx.PhysxArticulationLinkComponent = link
-            link.set_mass(1)
-        for link in self.robot.right_entity.get_links():
-            link: sapien.physx.PhysxArticulationLinkComponent = link
-            link.set_mass(1)
+        preserve_urdf_mass = bool(
+            kwags.get("left_embodiment_config", {}).get("preserve_urdf_mass", False)
+        )
+        if not preserve_urdf_mass:
+            entities = {
+                id(self.robot.left_entity): self.robot.left_entity,
+                id(self.robot.right_entity): self.robot.right_entity,
+            }
+            for entity in entities.values():
+                for link in entity.get_links():
+                    link: sapien.physx.PhysxArticulationLinkComponent = link
+                    link.set_mass(1)
 
     def load_camera(self, **kwags):
         """
@@ -411,10 +435,16 @@ class Base_Task(gym.Env):
             **kwags,
         )
         self.cameras.load_camera(self.scene)
-        self.scene.step()  # run a physical step
+        self._step_scene()  # run a physical step
         self.scene.update_render()  # sync pose from SAPIEN to renderer
 
     # =========================================================== Sapien ===========================================================
+
+    def _step_scene(self):
+        """Advance physics with embodiment-level forces applied continuously."""
+        if hasattr(self, "robot"):
+            self.robot.apply_passive_force()
+        self.scene.step()
 
     def _update_render(self):
         """
@@ -868,7 +898,7 @@ class Base_Task(gym.Env):
                 )
                 now_right_id += 1
 
-            self.scene.step()
+            self._step_scene()
             if self.render_freq and i % self.render_freq == 0:
                 self._update_render()
                 self.viewer.render()
@@ -1000,7 +1030,13 @@ class Base_Task(gym.Env):
             print(dir(contact))
             print(contact.bodies[0].entity.name, contact.bodies[1].entity.name)
 
-    def choose_best_pose(self, res_pose, center_pose, arm_tag: ArmTag = None):
+    def choose_best_pose(
+        self,
+        res_pose,
+        center_pose,
+        arm_tag: ArmTag = None,
+        final_advance: float | None = None,
+    ):
         """
         Choose the best pose from the list of target poses.
         - target_lst: List of target poses.
@@ -1009,18 +1045,53 @@ class Base_Task(gym.Env):
             return [-1, -1, -1, -1, -1, -1, -1]
         if arm_tag == "left":
             plan_multi_pose = self.robot.left_plan_multi_path
+            plan_pose = self.robot.left_plan_path
         elif arm_tag == "right":
             plan_multi_pose = self.robot.right_plan_multi_path
+            plan_pose = self.robot.right_plan_path
         target_lst = self.robot.create_target_pose_list(res_pose, center_pose, arm_tag)
         pose_num = len(target_lst)
         traj_lst = plan_multi_pose(target_lst)
         now_pose = None
-        now_step = -1
+        now_cost = float("inf")
+        final_rejections = []
         for i in range(pose_num):
             if traj_lst["status"][i] != "Success":
                 continue
-            if now_pose is None or len(traj_lst["position"][i]) < now_step:
+            pre_path = traj_lst["position"][i]
+            cost = self.robot.grasp_trajectory_cost(pre_path, arm_tag)
+            if final_advance is not None and final_advance > 0:
+                final_pose = np.asarray(target_lst[i], dtype=float).copy()
+                final_rotation = t3d.quaternions.quat2mat(final_pose[-4:])
+                final_pose[:3] += final_rotation @ np.array([final_advance, 0.0, 0.0])
+                final_path = plan_pose(
+                    final_pose.tolist(),
+                    constraint_pose=[1, 1, 1, 0, 0, 0],
+                    last_qpos=pre_path[-1],
+                )
+                if final_path["status"] != "Success":
+                    free_final_path = plan_pose(
+                        final_pose.tolist(),
+                        last_qpos=pre_path[-1],
+                    )
+                    final_rejections.append({
+                        "candidate": i,
+                        "pre_xyz": np.round(np.asarray(target_lst[i])[:3], 4).tolist(),
+                        "final_xyz": np.round(final_pose[:3], 4).tolist(),
+                        "constrained": final_path.get("failure_reason", final_path["status"]),
+                        "unconstrained": (
+                            "Success"
+                            if free_final_path["status"] == "Success"
+                            else free_final_path.get("failure_reason", free_final_path["status"])
+                        ),
+                    })
+                    continue
+                cost += self.robot.grasp_trajectory_cost(final_path["position"], arm_tag)
+            if now_pose is None or cost < now_cost:
                 now_pose = target_lst[i]
+                now_cost = cost
+        if final_advance is not None and now_pose is None and final_rejections:
+            print(f"No two-stage grasp candidate is reachable: {final_rejections}")
         return now_pose
 
     # test grasp pose of all contact points
@@ -1034,6 +1105,7 @@ class Base_Task(gym.Env):
         arm_tag: ArmTag,
         contact_point_id: int = 0,
         pre_dis: float = 0.0,
+        final_advance: float | None = None,
     ) -> list:
         """
         Obtain the grasp pose through the marked grasp point.
@@ -1055,7 +1127,12 @@ class Base_Task(gym.Env):
                                global_contact_pose_matrix_q @ np.array([-0.12 - pre_dis, 0, 0]).T)
         global_grasp_pose_q = t3d.quaternions.mat2quat(global_contact_pose_matrix_q)
         res_pose = list(global_grasp_pose_p) + list(global_grasp_pose_q)
-        res_pose = self.choose_best_pose(res_pose, actor.get_contact_point(contact_point_id, "list"), arm_tag)
+        res_pose = self.choose_best_pose(
+            res_pose,
+            actor.get_contact_point(contact_point_id, "list"),
+            arm_tag,
+            final_advance=final_advance,
+        )
         return res_pose
 
     def _default_choose_grasp_pose(self, actor: Actor, arm_tag: ArmTag, pre_dis: float) -> list:
@@ -1113,17 +1190,6 @@ class Base_Task(gym.Env):
             grasp_pose = grasp_pose.tolist()
             return grasp_pose
 
-        def check_pose(pre_pose, pose, arm_tag):
-            if arm_tag == "left":
-                plan_func = self.robot.left_plan_path
-            else:
-                plan_func = self.robot.right_plan_path
-            pre_path = plan_func(pre_pose)
-            if pre_path["status"] != "Success":
-                return False
-            pre_qpos = pre_path["position"][-1]
-            return plan_func(pose)["status"] == "Success"
-
         if contact_point_id is not None:
             if type(contact_point_id) != list:
                 contact_point_id = [contact_point_id]
@@ -1132,7 +1198,13 @@ class Base_Task(gym.Env):
             contact_point_id = actor.iter_contact_points()
 
         for i, _ in contact_point_id:
-            pre_pose = self.get_grasp_pose(actor, arm_tag, contact_point_id=i, pre_dis=pre_dis)
+            pre_pose = self.get_grasp_pose(
+                actor,
+                arm_tag,
+                contact_point_id=i,
+                pre_dis=pre_dis,
+                final_advance=pre_dis - target_dis,
+            )
             if pre_pose is None:
                 continue
             pose = get_grasp_pose(pre_pose, pre_dis - target_dis)
@@ -1200,6 +1272,9 @@ class Base_Task(gym.Env):
             target_dis=grasp_dis,
             contact_point_id=contact_point_id,
         )
+        if pre_grasp_pose is None or grasp_pose is None:
+            self.plan_success = False
+            return arm_tag, []
         if pre_grasp_pose == grasp_pose:
             return arm_tag, [
                 Action(arm_tag, "move", target_pose=pre_grasp_pose),
@@ -1461,7 +1536,7 @@ class Base_Task(gym.Env):
                     right_gripper["per_step"],
                 )  # TODO
 
-            self.scene.step()
+            self._step_scene()
 
             if self.render_freq and control_idx % self.render_freq == 0:
                 self._update_render()
@@ -1651,7 +1726,7 @@ class Base_Task(gym.Env):
 
                 now_right_id += 1
 
-            self.scene.step()
+            self._step_scene()
             self._update_render()
                 
             if self.check_success():

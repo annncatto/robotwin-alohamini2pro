@@ -36,13 +36,35 @@ def get_embodiment_config(robot_file):
     return embodiment_args
 
 
-def main(task_name=None, task_config=None):
+def _parse_task_params(entries):
+    """Parse repeatable KEY=YAML_VALUE task parameters from the CLI."""
+    result = {}
+    for entry in entries or []:
+        if "=" not in entry:
+            raise ValueError(f"Invalid --task-param {entry!r}; expected KEY=VALUE")
+        key, raw_value = entry.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError("--task-param key cannot be empty")
+        result[key] = yaml.safe_load(raw_value)
+    return result
+
+
+def main(task_name=None, task_config=None, diagnostic_seed=None, task_params=None):
 
     task = class_decorator(task_name)
     config_path = f"./task_config/{task_config}.yml"
 
     with open(config_path, "r", encoding="utf-8") as f:
         args = yaml.load(f.read(), Loader=yaml.FullLoader)
+
+    if diagnostic_seed is not None:
+        args["diagnostic_seed"] = int(diagnostic_seed)
+    if task_params:
+        args["task_parameters"] = {
+            **args.get("task_parameters", {}),
+            **task_params,
+        }
 
     args['task_name'] = task_name
 
@@ -104,7 +126,9 @@ def main(task_name=None, task_config=None):
 
 
 def run(TASK_ENV, args):
-    epid, suc_num, fail_num, seed_list = 0, 0, 0, []
+    diagnostic_seed = args.get("diagnostic_seed")
+    epid = int(diagnostic_seed) if diagnostic_seed is not None else 0
+    suc_num, fail_num, seed_list = 0, 0, []
 
     print(f"Task Name: \033[34m{args['task_name']}\033[0m")
 
@@ -115,7 +139,7 @@ def run(TASK_ENV, args):
         print("\033[93m" + "[Start Seed and Pre Motion Data Collection]" + "\033[0m")
         args["need_plan"] = True
 
-        if os.path.exists(os.path.join(args["save_path"], "seed.txt")):
+        if diagnostic_seed is None and os.path.exists(os.path.join(args["save_path"], "seed.txt")):
             with open(os.path.join(args["save_path"], "seed.txt"), "r") as file:
                 seed_list = file.read().split()
                 if len(seed_list) != 0:
@@ -129,13 +153,82 @@ def run(TASK_ENV, args):
                 TASK_ENV.setup_demo(now_ep_num=suc_num, seed=epid, **args)
                 TASK_ENV.play_once()
 
-                if TASK_ENV.plan_success and TASK_ENV.check_success():
+                task_success = TASK_ENV.check_success() if TASK_ENV.plan_success else False
+                if TASK_ENV.plan_success and task_success:
                     print(f"simulate data episode {suc_num} success! (seed = {epid})")
                     seed_list.append(epid)
                     TASK_ENV.save_traj_data(suc_num)
                     suc_num += 1
                 else:
                     print(f"simulate data episode {suc_num} fail! (seed = {epid})")
+                    if diagnostic_seed is not None:
+                        left_status = [result.get("status", "Unknown") for result in TASK_ENV.left_joint_path]
+                        right_status = [result.get("status", "Unknown") for result in TASK_ENV.right_joint_path]
+                        left_failures = [
+                            {"segment": index, "reason": result.get("failure_reason", "unknown")}
+                            for index, result in enumerate(TASK_ENV.left_joint_path)
+                            if result.get("status") != "Success"
+                        ]
+                        right_failures = [
+                            {"segment": index, "reason": result.get("failure_reason", "unknown")}
+                            for index, result in enumerate(TASK_ENV.right_joint_path)
+                            if result.get("status") != "Success"
+                        ]
+
+                        def wrist_roll_summary(paths):
+                            summary = []
+                            for index, result in enumerate(paths):
+                                positions = result.get("position")
+                                if result.get("status") != "Success" or positions is None or len(positions) == 0:
+                                    summary.append({"segment": index, "status": result.get("status", "Unknown")})
+                                    continue
+                                # Planner paths contain the six arm joints in
+                                # arm_joints_name order; wrist_roll is last.
+                                wrist = positions[:, -1]
+                                summary.append({
+                                    "segment": index,
+                                    "start": round(float(wrist[0]), 4),
+                                    "end": round(float(wrist[-1]), 4),
+                                    "range": [round(float(wrist.min()), 4), round(float(wrist.max()), 4)],
+                                    "travel": round(float(abs(wrist[1:] - wrist[:-1]).sum()), 4),
+                                })
+                            return summary
+
+                        print(
+                            "Diagnostic result: "
+                            f"plan_success={TASK_ENV.plan_success}, "
+                            f"task_success={task_success}, "
+                            f"left_plan_status={left_status}, "
+                            f"right_plan_status={right_status}"
+                        )
+                        print(f"Diagnostic left wrist_roll: {wrist_roll_summary(TASK_ENV.left_joint_path)}")
+                        print(f"Diagnostic right wrist_roll: {wrist_roll_summary(TASK_ENV.right_joint_path)}")
+                        print(f"Diagnostic planner failures: left={left_failures}, right={right_failures}")
+
+                        gripper_state = {}
+                        for side in ("left", "right"):
+                            joint = TASK_ENV.robot.left_entity.find_joint_by_name(f"{side}_gripper")
+                            if joint is None:
+                                continue
+                            entity = TASK_ENV.robot.left_entity
+                            active_joints = entity.get_active_joints()
+                            qpos = entity.get_qpos()[active_joints.index(joint)]
+                            gripper_state[side] = {
+                                "qpos": round(float(qpos), 5),
+                                "drive_target": round(float(joint.get_drive_target()[0]), 5),
+                            }
+                        hammer_contacts = []
+                        for contact in TASK_ENV.scene.get_contacts():
+                            names = [body.entity.name for body in contact.bodies]
+                            if "020_hammer" not in names:
+                                continue
+                            impulses = [float(np.linalg.norm(point.impulse)) for point in contact.points]
+                            hammer_contacts.append({
+                                "pair": names,
+                                "max_impulse": round(max(impulses, default=0.0), 7),
+                            })
+                        print(f"Diagnostic gripper joints: {gripper_state}")
+                        print(f"Diagnostic hammer contacts after planning stopped: {hammer_contacts}")
                     fail_num += 1
 
                 TASK_ENV.close_env()
@@ -168,11 +261,16 @@ def run(TASK_ENV, args):
 
             epid += 1
 
-            with open(os.path.join(args["save_path"], "seed.txt"), "w") as file:
-                for sed in seed_list:
-                    file.write("%s " % sed)
+            if diagnostic_seed is None:
+                with open(os.path.join(args["save_path"], "seed.txt"), "w") as file:
+                    for sed in seed_list:
+                        file.write("%s " % sed)
+            else:
+                print(f"Diagnostic seed test complete; seed.txt was not modified (seed={diagnostic_seed}).")
+                break
 
-        print(f"\nComplete simulation, failed \033[91m{fail_num}\033[0m times / {epid} tries \n")
+        tries = 1 if diagnostic_seed is not None else epid
+        print(f"\nComplete simulation, failed \033[91m{fail_num}\033[0m times / {tries} tries \n")
     else:
         print("\033[93m" + "Use Saved Seeds List".center(30, "-") + "\033[0m")
         with open(os.path.join(args["save_path"], "seed.txt"), "r") as file:
@@ -243,8 +341,26 @@ if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("task_name", type=str)
     parser.add_argument("task_config", type=str)
+    parser.add_argument(
+        "--diagnostic-seed",
+        type=int,
+        default=None,
+        help="Run exactly one seed during pre-motion planning and do not modify seed.txt.",
+    )
+    parser.add_argument(
+        "--task-param",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Override a task-specific parameter; VALUE is parsed as YAML. Repeat as needed.",
+    )
     parser = parser.parse_args()
     task_name = parser.task_name
     task_config = parser.task_config
 
-    main(task_name=task_name, task_config=task_config)
+    main(
+        task_name=task_name,
+        task_config=task_config,
+        diagnostic_seed=parser.diagnostic_seed,
+        task_params=_parse_task_params(parser.task_param),
+    )

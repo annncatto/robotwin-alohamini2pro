@@ -16,7 +16,10 @@ def pause(task, till_close=False, show_point=False):
         while not task.viewer.closed:
             for point in Point.points:
                 point.update()
-            task.scene.step()
+            if hasattr(task, "_step_scene"):
+                task._step_scene()
+            else:
+                task.scene.step()
             task.scene.update_render()
             task.viewer.render()
 

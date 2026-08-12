@@ -46,14 +46,29 @@ class Robot:
         self.left_joint_damping = left_embodiment_args.get("joint_damping", 200)
         self.left_gripper_stiffness = left_embodiment_args.get("gripper_stiffness", 1000)
         self.left_gripper_damping = left_embodiment_args.get("gripper_damping", 200)
+        self.continuous_gravity_compensation = bool(
+            left_embodiment_args.get("continuous_gravity_compensation", False)
+        )
         self.left_planner_type = left_embodiment_args.get("planner", "mplib_RRT")
         self.left_move_group = left_embodiment_args["move_group"][0]
         self.left_ee_name = left_embodiment_args["ee_joints"][0]
         self.left_arm_joints_name = left_embodiment_args["arm_joints_name"][0]
         self.left_gripper_name = left_embodiment_args["gripper_name"][0]
         self.left_gripper_bias = left_embodiment_args["gripper_bias"]
+        self.left_gripper_center_offset = np.asarray(
+            left_embodiment_args.get("gripper_center_offset", [0.0, 0.0, 0.0]),
+            dtype=np.float64,
+        )
         self.left_gripper_scale = left_embodiment_args["gripper_scale"]
+        self.left_initial_gripper_command = float(
+            left_embodiment_args.get(
+                "initial_gripper_command",
+                left_embodiment_args.get("initial_gripper_value", 0.0),
+            )
+        )
         self.left_homestate = left_embodiment_args.get("homestate", [[0] * len(self.left_arm_joints_name)])[0]
+        self.fixed_joint_positions = left_embodiment_args.get("fixed_joint_positions", {})
+        self.initialize_homestate_qpos = left_embodiment_args.get("initialize_homestate_qpos", False)
         self.left_fix_gripper_name = left_embodiment_args.get("fix_gripper_name", [])
         self.left_delta_matrix = np.array(left_embodiment_args.get("delta_matrix", [[1, 0, 0], [0, 1, 0], [0, 0, 1]]))
         self.left_inv_delta_matrix = np.linalg.inv(self.left_delta_matrix)
@@ -79,7 +94,17 @@ class Robot:
         self.right_arm_joints_name = right_embodiment_args["arm_joints_name"][1]
         self.right_gripper_name = right_embodiment_args["gripper_name"][1]
         self.right_gripper_bias = right_embodiment_args["gripper_bias"]
+        self.right_gripper_center_offset = np.asarray(
+            right_embodiment_args.get("gripper_center_offset", [0.0, 0.0, 0.0]),
+            dtype=np.float64,
+        )
         self.right_gripper_scale = right_embodiment_args["gripper_scale"]
+        self.right_initial_gripper_command = float(
+            right_embodiment_args.get(
+                "initial_gripper_command",
+                right_embodiment_args.get("initial_gripper_value", 0.0),
+            )
+        )
         self.right_homestate = right_embodiment_args.get("homestate", [[1] * len(self.right_arm_joints_name)])[1]
         self.right_fix_gripper_name = right_embodiment_args.get("fix_gripper_name", [])
         self.right_delta_matrix = np.array(right_embodiment_args.get("delta_matrix", [[1, 0, 0], [0, 1, 0], [0, 0, 1]]))
@@ -95,6 +120,16 @@ class Robot:
 
         self.left_rotate_lim = left_embodiment_args.get("rotate_lim", [0, 0])
         self.right_rotate_lim = right_embodiment_args.get("rotate_lim", [0, 0])
+        self.left_grasp_roll_candidates = left_embodiment_args.get("grasp_roll_candidates", [0.0])
+        self.right_grasp_roll_candidates = right_embodiment_args.get("grasp_roll_candidates", [0.0])
+        self.left_grasp_joint_travel_weights = np.asarray(
+            left_embodiment_args.get("grasp_joint_travel_weights", [1.0] * len(self.left_arm_joints_name)),
+            dtype=float,
+        )
+        self.right_grasp_joint_travel_weights = np.asarray(
+            right_embodiment_args.get("grasp_joint_travel_weights", [1.0] * len(self.right_arm_joints_name)),
+            dtype=float,
+        )
 
         self.left_perfect_direction = left_embodiment_args.get("grasp_perfect_direction",
                                                                ["front_right", "front_left"])[0]
@@ -146,18 +181,75 @@ class Robot:
     def create_target_pose_list(self, origin_pose, center_pose, arm_tag=None):
         res_lst = []
         rotate_lim = (self.left_rotate_lim if arm_tag == "left" else self.right_rotate_lim)
-        rotate_step = (rotate_lim[1] - rotate_lim[0]) / CONFIGS.ROTATE_NUM
-        for i in range(CONFIGS.ROTATE_NUM):
-            now_pose = transforms.rotate_along_axis(
-                origin_pose,
-                center_pose,
-                [0, 1, 0],
-                rotate_step * i + rotate_lim[0],
-                axis_type="target",
-                towards=[0, -1, 0],
+        roll_candidates = (
+            self.left_grasp_roll_candidates if arm_tag == "left" else self.right_grasp_roll_candidates
+        )
+        if not roll_candidates or CONFIGS.ROTATE_NUM % len(roll_candidates) != 0:
+            raise ValueError(
+                "grasp_roll_candidates must be non-empty and divide ROTATE_NUM "
+                f"({CONFIGS.ROTATE_NUM}), got {roll_candidates}"
             )
-            res_lst.append(now_pose)
+        pitch_count = CONFIGS.ROTATE_NUM // len(roll_candidates)
+        rotate_step = (rotate_lim[1] - rotate_lim[0]) / pitch_count
+        for roll in roll_candidates:
+            for i in range(pitch_count):
+                now_pose = transforms.rotate_along_axis(
+                    origin_pose,
+                    center_pose,
+                    [0, 1, 0],
+                    rotate_step * i + rotate_lim[0],
+                    axis_type="target",
+                    towards=[0, -1, 0],
+                )
+                if not np.isclose(roll, 0.0):
+                    pose_arr = np.asarray(now_pose, dtype=float)
+                    rotation = t3d.quaternions.quat2mat(pose_arr[-4:])
+                    rotation = rotation @ t3d.axangles.axangle2mat([1, 0, 0], float(roll))
+                    pose_arr[-4:] = t3d.quaternions.mat2quat(rotation)
+                    now_pose = pose_arr.tolist()
+                res_lst.append(now_pose)
         return res_lst
+
+    def grasp_trajectory_cost(self, positions, arm_tag=None):
+        positions = np.asarray(positions, dtype=float)
+        if positions.ndim != 2 or len(positions) == 0:
+            return float("inf")
+        weights = (
+            self.left_grasp_joint_travel_weights
+            if arm_tag == "left" else self.right_grasp_joint_travel_weights
+        )
+        if positions.shape[1] != len(weights):
+            raise ValueError(
+                f"Grasp trajectory has {positions.shape[1]} joints but {len(weights)} weights"
+            )
+        if len(positions) == 1:
+            return 0.0
+        travel = np.abs(np.diff(positions, axis=0)).sum(axis=0)
+        return float(np.dot(travel, weights))
+
+    def _resolve_start_qpos(self, last_qpos, arm_tag):
+        """Merge an arm-only planner result back into the articulation qpos."""
+        entity = self.left_entity if arm_tag == "left" else self.right_entity
+        if last_qpos is None:
+            return entity.get_qpos()
+
+        last_qpos = np.asarray(last_qpos, dtype=float)
+        articulation_qpos = entity.get_qpos().copy()
+        if len(last_qpos) == len(articulation_qpos):
+            return last_qpos.copy()
+
+        arm_joint_names = self.left_arm_joints_name if arm_tag == "left" else self.right_arm_joints_name
+        if len(last_qpos) != len(arm_joint_names):
+            raise ValueError(
+                f"{arm_tag} last_qpos has {len(last_qpos)} values; expected either "
+                f"{len(arm_joint_names)} arm joints or {len(articulation_qpos)} articulation joints"
+            )
+        qpos_indices = {
+            joint.get_name(): index for index, joint in enumerate(entity.get_active_joints())
+        }
+        for joint_name, value in zip(arm_joint_names, last_qpos, strict=True):
+            articulation_qpos[qpos_indices[joint_name]] = value
+        return articulation_qpos
 
     def get_constraint_pose(self, ori_vec: list, arm_tag=None):
         inv_delta_matrix = (self.left_inv_delta_matrix if arm_tag == "left" else self.right_inv_delta_matrix)
@@ -228,11 +320,67 @@ class Robot:
             )
 
     def move_to_homestate(self):
+        if self.initialize_homestate_qpos:
+            def initialize_entity(entity, arm_targets):
+                active_joints = entity.get_active_joints()
+                joint_indices = {joint.get_name(): i for i, joint in enumerate(active_joints)}
+                qpos = entity.get_qpos().copy()
+                for joint_name, position in self.fixed_joint_positions.items():
+                    qpos[joint_indices[joint_name]] = position
+                for joint_name, position in arm_targets.items():
+                    qpos[joint_indices[joint_name]] = position
+                entity.set_qpos(qpos)
+                entity.set_qvel(np.zeros_like(qpos))
+
+            left_targets = dict(zip(self.left_arm_joints_name, self.left_homestate))
+            right_targets = dict(zip(self.right_arm_joints_name, self.right_homestate))
+            # URDF articulations otherwise start every revolute joint at zero.
+            # For rotating jaws that zero pose is geometrically invalid, and the
+            # first physics steps visibly force the jaw out of self-penetration.
+            # Initialize the physical qpos directly at the same normalized
+            # gripper state that the task expects before any frame is rendered.
+            left_targets[self.left_gripper_name["base"]] = (
+                self.left_gripper_scale[0]
+                + self.left_initial_gripper_command * (self.left_gripper_scale[1] - self.left_gripper_scale[0])
+            )
+            right_targets[self.right_gripper_name["base"]] = (
+                self.right_gripper_scale[0]
+                + self.right_initial_gripper_command * (self.right_gripper_scale[1] - self.right_gripper_scale[0])
+            )
+            if self.left_entity is self.right_entity:
+                initialize_entity(self.left_entity, {**left_targets, **right_targets})
+            else:
+                initialize_entity(self.left_entity, left_targets)
+                initialize_entity(self.right_entity, right_targets)
+
+            self.left_gripper_val = self.left_initial_gripper_command
+            self.right_gripper_val = self.right_initial_gripper_command
+
+        for joint_name, position in self.fixed_joint_positions.items():
+            joint = self.left_entity.find_joint_by_name(joint_name)
+            if joint is None:
+                raise ValueError(f"Unknown fixed joint in embodiment config: {joint_name}")
+            joint.set_drive_target(position)
+            joint.set_drive_velocity_target(0.0)
+
         for i, joint in enumerate(self.left_arm_joints):
             joint.set_drive_target(self.left_homestate[i])
 
         for i, joint in enumerate(self.right_arm_joints):
             joint.set_drive_target(self.right_homestate[i])
+
+        for joint, multiplier, offset in self.left_gripper:
+            joint.set_drive_target(
+                (self.left_gripper_scale[0]
+                 + self.left_initial_gripper_command * (self.left_gripper_scale[1] - self.left_gripper_scale[0]))
+                * multiplier + offset
+            )
+        for joint, multiplier, offset in self.right_gripper:
+            joint.set_drive_target(
+                (self.right_gripper_scale[0]
+                 + self.right_initial_gripper_command * (self.right_gripper_scale[1] - self.right_gripper_scale[0]))
+                * multiplier + offset
+            )
 
     def set_origin_endpose(self):
         self.left_original_pose = self.get_left_ee_pose()
@@ -329,11 +477,16 @@ class Robot:
 
     def _trans_from_gripper_to_endlink(self, target_pose, arm_tag=None):
         gripper_bias = (self.left_gripper_bias if arm_tag == "left" else self.right_gripper_bias)
+        gripper_center_offset = (
+            self.left_gripper_center_offset if arm_tag == "left" else self.right_gripper_center_offset
+        )
         inv_delta_matrix = (self.left_inv_delta_matrix if arm_tag == "left" else self.right_inv_delta_matrix)
         target_pose_arr = np.array(target_pose)
         gripper_pose_pos, gripper_pose_quat = deepcopy(target_pose_arr[0:3]), deepcopy(target_pose_arr[-4:])
         gripper_pose_mat = t3d.quaternions.quat2mat(gripper_pose_quat)
-        gripper_pose_pos += gripper_pose_mat @ np.array([0.12 - gripper_bias, 0, 0]).T
+        gripper_pose_pos += gripper_pose_mat @ (
+            np.array([0.12 - gripper_bias, 0, 0]) + gripper_center_offset
+        ).T
         gripper_pose_mat = gripper_pose_mat @ inv_delta_matrix
         gripper_pose_quat = t3d.quaternions.mat2quat(gripper_pose_mat)
         return sapien.Pose(gripper_pose_pos, gripper_pose_quat)
@@ -362,10 +515,7 @@ class Robot:
     ):
         if constraint_pose is not None:
             constraint_pose = self.get_constraint_pose(constraint_pose, arm_tag="left")
-        if last_qpos is None:
-            now_qpos = self.left_entity.get_qpos()
-        else:
-            now_qpos = deepcopy(last_qpos)
+        now_qpos = self._resolve_start_qpos(last_qpos, "left")
         target_lst_copy = deepcopy(target_lst)
         for i in range(len(target_lst_copy)):
             target_lst_copy[i] = self._trans_from_gripper_to_endlink(target_lst_copy[i], arm_tag="left")
@@ -397,10 +547,7 @@ class Robot:
     ):
         if constraint_pose is not None:
             constraint_pose = self.get_constraint_pose(constraint_pose, arm_tag="right")
-        if last_qpos is None:
-            now_qpos = self.right_entity.get_qpos()
-        else:
-            now_qpos = deepcopy(last_qpos)
+        now_qpos = self._resolve_start_qpos(last_qpos, "right")
         target_lst_copy = deepcopy(target_lst)
         for i in range(len(target_lst_copy)):
             target_lst_copy[i] = self._trans_from_gripper_to_endlink(target_lst_copy[i], arm_tag="right")
@@ -432,10 +579,7 @@ class Robot:
     ):
         if constraint_pose is not None:
             constraint_pose = self.get_constraint_pose(constraint_pose, arm_tag="left")
-        if last_qpos is None:
-            now_qpos = self.left_entity.get_qpos()
-        else:
-            now_qpos = deepcopy(last_qpos)
+        now_qpos = self._resolve_start_qpos(last_qpos, "left")
 
         trans_target_pose = self._trans_from_gripper_to_endlink(target_pose, arm_tag="left")
 
@@ -466,10 +610,7 @@ class Robot:
     ):
         if constraint_pose is not None:
             constraint_pose = self.get_constraint_pose(constraint_pose, arm_tag="right")
-        if last_qpos is None:
-            now_qpos = self.right_entity.get_qpos()
-        else:
-            now_qpos = deepcopy(last_qpos)
+        now_qpos = self._resolve_start_qpos(last_qpos, "right")
 
         trans_target_pose = self._trans_from_gripper_to_endlink(target_pose, arm_tag="right")
 
@@ -590,6 +731,9 @@ class Robot:
             print("No arm tag")
             return
         gripper_bias = (self.left_gripper_bias if arm_tag == "left" else self.right_gripper_bias)
+        gripper_center_offset = (
+            self.left_gripper_center_offset if arm_tag == "left" else self.right_gripper_center_offset
+        )
         global_trans_matrix = (self.left_global_trans_matrix if arm_tag == "left" else self.right_global_trans_matrix)
         delta_matrix = (self.left_delta_matrix if arm_tag == "left" else self.right_delta_matrix)
         ee_pose = (self.left_ee.global_pose if arm_tag == "left" else self.right_ee.global_pose)
@@ -598,7 +742,10 @@ class Robot:
         dis = gripper_bias
         if is_endpose == False:
             dis -= 0.12
-        endpose_arr[:3, 3] = ee_pose.p + endpose_arr[:3, :3] @ np.array([dis, 0, 0]).T
+        endpose_arr[:3, 3] = (
+            ee_pose.p
+            + endpose_arr[:3, :3] @ (np.array([dis, 0, 0]) - gripper_center_offset).T
+        )
         res = (endpose_arr[:3, 3].tolist() + t3d.quaternions.mat2quat(endpose_arr[:3, :3]).tolist())
         return res
 
@@ -606,9 +753,19 @@ class Robot:
         qf = entity.compute_passive_force(gravity=True, coriolis_and_centrifugal=True)
         entity.set_qf(qf)
 
+    def apply_passive_force(self):
+        """Apply compensation once per unique articulation before a physics step."""
+        if not self.continuous_gravity_compensation:
+            return
+        entities = {id(self.left_entity): self.left_entity, id(self.right_entity): self.right_entity}
+        for entity in entities.values():
+            self._entity_qf(entity)
+
     def set_arm_joints(self, target_position, target_velocity, arm_tag):
-        self._entity_qf(self.left_entity)
-        self._entity_qf(self.right_entity)
+        if not self.continuous_gravity_compensation:
+            entities = {id(self.left_entity): self.left_entity, id(self.right_entity): self.right_entity}
+            for entity in entities.values():
+                self._entity_qf(entity)
 
         joint_lst = self.left_arm_joints if arm_tag == "left" else self.right_arm_joints
         for j in range(len(joint_lst)):
